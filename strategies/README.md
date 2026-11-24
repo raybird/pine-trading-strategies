@@ -22,7 +22,7 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 | `TnSovereignSessionQuantV6` | 時空對位開盤區間突破策略 |
 | `TnSovereignHFTEngineV6` | 機構級 HFT 機率評分引擎 |
 
-## Trend & Momentum（趨勢與動量，24）
+## Trend & Momentum（趨勢與動量，25）
 
 | 策略 | 說明 |
 |------|------|
@@ -50,6 +50,7 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 | `TnSovereignMaConfluenceV6` | MA 交叉匯流策略（EMA/SMA/WMA/RMA/HMA 五型 + HTF 趨勢 + RSI/ADX/Vol/Session 堆疊過濾 + ATR/百分比雙風險引擎），移植自 Viprasol-Tech/pine-script-strategy |
 | `TnSovereignCommodityPulseMatrixV6` | 商品/期貨六類別多時框評分矩陣（Flow/Mom/Trend/Vol/Struct/Div 跨 TF1/TF2/TF3 標準化 → 總分 + Heat Score 0-1 → Breakout/Pullback/Continuation 三家族入場狀態機 → ATR+成交量品質閘門 + Final Gate 證據計數 → A-Setup 分級 + Early Reversal 候選 + Diamond Zones 語境圖層 → ATR SL 與 TP1/TP2/TP3 三段停利 + 單一 stop level 保本防競態），移植自 casoon/pine-scripts (WavesUnchained) Commodity Pulse Matrix v4.2.1 |
 | `TnSovereignAtrBandRatchetTrendV6` | ATR 單向棘輪帶趨勢追蹤（EMA(21) 基底 + ATR(10)×2 單向棘輪支撐／阻力帶 → 收盤越帶即停損反手 → 趨勢中回測 EMA 基底再進場 → 帶緣即真實盤中停損 + R 倍數停利 → 風險距離定倉（syminfo.pointvalue 風險金額 ÷ 停損距離）並以槓桿名目封頂 + HTF 偏見閘門 + 時段/每日平倉紀律 + JSON Webhook），移植自 loctai/pinescript (MIT) trend_following.pine |
+| `TnSovereignKamaEfficiencyRegimeV6` | KAMA 效率比率自適應趨勢（ER=｜src−src[n]｜/Σ｜src−src[1]｜→ sc=[ER×(快α−慢α)+慢α]² 之 Kaufman 自適應平滑 → 快慢雙 KAMA 交叉 + ER 下限 + 快線斜率確認 → ATR 2.0× 停損 / 2.5R 目標 / 1R 保本 / 12 根上限 + 風險距離定倉與槓桿封頂 + 日線 EMA200 方向與斜率閘門 + RVOL/時段/冷卻/DD + JSON Webhook），移植自 mihakralj/pinescript (MIT) KAMA |
 
 ## Mean Reversion & Oscillator（均值回歸與振盪指標，27）
 
@@ -270,4 +271,4 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 
 ---
 
-*策略總數：194（v26.1124.0630 更新）*
+*策略總數：195（v26.1125.0630 更新）*
