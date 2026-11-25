@@ -1,0 +1,259 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════
+//  TeleNexus Sovereign Kalman Percentile Regime V6
+//  主權化移植自 NQ-stats-MX/kalman-percentile-bands (MIT License,
+//  Copyright 2026 NQ-stats-MX) kalmanpercentilebands.pine @
+//  ee1c39fa20f8b8296678aba8f21f7c35d31d45a9
+// ═══════════════════════════════════════════════════════════════════════════
+//  Version   : v26.1126.0630
+//  Timestamp : 2026-11-26 06:30 CST (UTC+8)
+//  Source    : NQ-stats-MX/kalman-percentile-bands — MIT — Kalman Percentile Bands
+//  Core      : 局部水平卡爾曼濾波估計公允均值 km，波動以 1 根報酬平方之
+//              EWMA 標準化 z=(src−km)/vol；上下帶取 z 在 lookback 窗內之
+//              「實測線性內插分位數」再乘回 vol，不假設常態分配，保留厚尾
+//              與偏斜；進場要求前根落入尾端且當根收盤重新跨越分位帶。
+//
+//  主權化要點（相對原指標）
+//    1. 原作 solely indicator() → 改寫為 self-contained v6 strategy()，
+//       以百分位-rank 尾端定位 + 收盤復原 + 卡爾曼均值斜率為進場證據
+//    2. 加入 ATR 硬停損 + R 倍數停利 + 1R 保本 + 最長持倉，封閉無限風險
+//    3. 風險距離定倉 + 名目槓桿封頂，qty 以 int 落地
+//    4. 日線 EMA200 方向與斜率雙閘門（前根已收盤值、ignore_invalid_symbol）
+//       + 選配 RVOL / 時段 / 每日平倉 / 冷卻 / DD 守門
+//    5. process_orders_on_close=false、barstate.isconfirmed；分位帶一律
+//       使用前一根已收盤之分量，訊號僅於已收盤 K 棒判定
+//    6. JSON Webhook 與因果儀表板；移除任何績效宣稱
+// ═══════════════════════════════════════════════════════════════════════════
+strategy("Tn Sovereign Kalman Percentile Regime V6", "TnKalmanPct_v26",
+     overlay = true,
+     initial_capital = 50000,
+     currency = currency.USD,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.02,
+     slippage = 1,
+     pyramiding = 0,
+     calc_on_every_tick = false,
+     process_orders_on_close = false,
+     max_bars_back = 1000)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  INPUTS
+// ─────────────────────────────────────────────────────────────────────────
+GRP_K = "① 卡爾曼與分位引擎"
+src        = input.source(close, "來源序列", group = GRP_K)
+qr         = input.float(0.02, "Q/R 敏感度（愈大均值愈快）", minval = 0.0001, maxval = 1.0, step = 0.005, group = GRP_K)
+adaptQ     = input.bool(true, "波動自適應過程噪訊", group = GRP_K, tooltip = "Q = qr × clamp(快 vol / 慢 vol)²，震盪時放慢均值、急波動時加快。")
+vFastLen   = input.int(20, "快波動週期", minval = 2, maxval = 200, group = GRP_K)
+vSlowLen   = input.int(200, "慢波動週期", minval = 10, maxval = 1000, group = GRP_K)
+volLen     = input.int(30, "帶寬波動週期 (EWMA)", minval = 2, maxval = 500, group = GRP_K)
+lookback   = input.int(500, "分位數取樣窗 (K 棒)", minval = 100, maxval = 5000, group = GRP_K)
+bandPct    = input.float(95.0, "中央分位帶 (%)", minval = 50.0, maxval = 99.9, step = 0.5, group = GRP_K)
+tailRank   = input.float(5.0, "尾端 percentrank 阈值 (%)", minval = 0.5, maxval = 25.0, step = 0.5, group = GRP_K)
+allowShort = input.bool(false, "啟用空頭鏡像", group = GRP_K)
+
+GRP_E = "② 出場 (Exits)"
+useAtrStop = input.bool(true, "啟用 ATR 硬停損（強烈建議）", group = GRP_E)
+stopAtr    = input.float(1.5, "停損距離 (×ATR)", minval = 0.25, step = 0.25, group = GRP_E)
+targetR    = input.float(2.0, "停利目標 (R)，0＝停用", minval = 0.0, step = 0.25, group = GRP_E)
+useBE      = input.bool(true, "1R 後保本", group = GRP_E)
+maxHold    = input.int(8, "最長持倉 K 棒", minval = 1, group = GRP_E)
+
+GRP_R = "③ 風險與紀律 (Risk)"
+riskPct      = input.float(0.5, "單筆風險 (% 權益)", minval = 0.1, maxval = 5.0, step = 0.1, group = GRP_R)
+useLevCap    = input.bool(true, "啟用名目槓桿上限", group = GRP_R)
+maxLev       = input.float(2.0, "最大名目槓桿（名目 / 權益）", minval = 0.5, step = 0.25, group = GRP_R)
+cooldownBars = input.int(2, "出場後冷卻 K 棒", minval = 0, group = GRP_R)
+maxDD        = input.float(20.0, "最大回撤守門 (%)（0＝停用）", minval = 0.0, step = 1.0, group = GRP_R)
+
+GRP_F = "④ 濾網 (Filters)"
+useDaily   = input.bool(true, "啟用日線 EMA 體制與斜率閘門", group = GRP_F)
+dailyLen   = input.int(200, "日線 EMA 週期", minval = 20, maxval = 500, group = GRP_F)
+useSession = input.bool(false, "啟用進場時段濾網", group = GRP_F)
+sessionStr = input.session("0000-2345", "進場時段", group = GRP_F)
+useEodFlat = input.bool(false, "每日強制平倉", group = GRP_F)
+eodHour    = input.int(15, "平倉小時", minval = 0, maxval = 23, group = GRP_F)
+eodMinute  = input.int(55, "平倉分鐘", minval = 0, maxval = 59, group = GRP_F)
+useRvol    = input.bool(false, "啟用 RVOL 流動性閘門", group = GRP_F)
+rvolMin    = input.float(0.8, "RVOL 下限", minval = 0.1, step = 0.1, group = GRP_F)
+
+GRP_D = "⑤ 顯示 (Display)"
+showBands   = input.bool(true, "顯示卡爾曼均值與分位帶", group = GRP_D)
+showLevels  = input.bool(true, "顯示停損 / 停利線", group = GRP_D)
+showSignals = input.bool(true, "顯示訊號", group = GRP_D)
+showDash    = input.bool(true, "顯示因果儀表板", group = GRP_D)
+useWebhook  = input.bool(false, "啟用 JSON Webhook", group = GRP_D)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  核心量（卡爾曼局部水平 + 實測分位數帶）
+// ─────────────────────────────────────────────────────────────────────────
+float d1 = nz(src - src[1])
+float vFast = math.sqrt(ta.ema(d1 * d1, vFastLen))
+float vSlow = math.sqrt(ta.ema(d1 * d1, vSlowLen))
+float vol = math.sqrt(ta.ema(d1 * d1, volLen))
+
+float ratio = adaptQ and vSlow > 0.0 ? math.max(0.5, math.min(3.0, vFast / vSlow)) : 1.0
+float qEff = qr * ratio * ratio
+
+var float km = na
+var float kP = 1.0
+if na(km)
+    km := src
+else
+    float pp = kP + qEff
+    float kg = pp / (pp + 1.0)
+    km := km + kg * (src - km)
+    kP := (1.0 - kg) * pp
+
+float z = vol > 0.0 ? (src - km) / vol : na
+
+float pU = 50.0 + bandPct / 2.0
+float pL = 50.0 - bandPct / 2.0
+float qU = ta.percentile_linear_interpolation(z, lookback, pU)
+float qL = ta.percentile_linear_interpolation(z, lookback, pL)
+float pRank = ta.percentrank(z, lookback)
+
+// 分位帶完全由前一根已收盤之 kP/qU/qL/vol 組成，避免當根尖峰撐開自己的帶
+float kmRef = km[1]
+float volRef = vol[1]
+float qURef = qU[1]
+float qLRef = qL[1]
+float bandU = kmRef + qURef * volRef
+float bandL = kmRef + qLRef * volRef
+
+float atrV = ta.atr(14)
+float dEmaRaw = request.security(syminfo.tickerid, "1D", ta.ema(close, dailyLen), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+float dEma = dEmaRaw[1]
+bool regimeLong = not useDaily or (not na(dEma) and not na(dEma[1]) and close > dEma and dEma > dEma[1])
+bool regimeShort = not useDaily or (not na(dEma) and not na(dEma[1]) and close < dEma and dEma < dEma[1])
+
+float rvolV = na
+if useRvol
+    float volAvg = ta.sma(volume, 20)
+    rvolV := volAvg > 0.0 ? volume / volAvg : na
+bool rvolOk = not useRvol or (not na(rvolV) and rvolV >= rvolMin)
+
+float riskDist = math.max(stopAtr * atrV, syminfo.mintick)
+bool ddOk = maxDD <= 0.0 or strategy.equity >= strategy.initial_capital * (1.0 - maxDD / 100.0)
+
+var int lastExitBar = na
+bool justClosed = strategy.closedtrades > 0 and strategy.closedtrades.exit_bar_index(strategy.closedtrades - 1) == bar_index
+if justClosed
+    lastExitBar := bar_index
+bool inCooldown = cooldownBars > 0 and not na(lastExitBar) and (bar_index - lastExitBar) < cooldownBars
+
+bool sessionOk = not useSession or not na(time(timeframe.period, sessionStr))
+bool dataOk = not na(km) and not na(km[1]) and not na(km[2]) and not na(z) and not na(z[1]) and not na(qU) and not na(qL) and not na(pRank) and not na(bandU) and not na(bandL) and vol > 0.0
+bool baseOk = barstate.isconfirmed and strategy.position_size == 0 and sessionOk and ddOk and rvolOk and not inCooldown and dataOk
+
+// 前根深入尾部 → 當根收盤重返分位帶 → 卡爾曼均值斜率同向確認
+bool tailLong  = pRank[1] <= tailRank and z[1] < 0.0
+bool tailShort = pRank[1] >= 100.0 - tailRank and z[1] > 0.0
+bool reclaimLong  = close[1] < bandL and close > bandL and close > close[1] and z > z[1] and km > km[1]
+bool reclaimShort = close[1] > bandU and close < bandU and close < close[1] and z < z[1] and km < km[1]
+
+bool longSignal  = baseOk and regimeLong and tailLong and reclaimLong
+bool shortSignal = allowShort and baseOk and regimeShort and tailShort and reclaimShort
+
+// 風險距離定倉 + 名目槓桿封頂
+float qtyRaw = strategy.equity * riskPct / 100.0 / math.max(riskDist * syminfo.pointvalue, syminfo.mintick)
+int qty = int(math.max(1, math.floor(qtyRaw)))
+if useLevCap
+    int qtyCap = int(math.floor(strategy.equity * maxLev / math.max(close * syminfo.pointvalue, syminfo.mintick)))
+    qty := math.min(qty, math.max(1, qtyCap))
+
+// ─────────────────────────────────────────────────────────────────────────
+//  執行（訊號 K 收盤確認 → 下一根開盤成交）
+// ─────────────────────────────────────────────────────────────────────────
+var float activeStop = na
+var float activeTarget = na
+
+if longSignal
+    activeStop   := useAtrStop ? close - riskDist : na
+    activeTarget := targetR > 0.0 ? close + targetR * riskDist : na
+    strategy.entry("KalPct Long", strategy.long, qty = qty)
+    strategy.exit("KalPct Long Exit", "KalPct Long", stop = activeStop, limit = activeTarget)
+if shortSignal
+    activeStop   := useAtrStop ? close + riskDist : na
+    activeTarget := targetR > 0.0 ? close - targetR * riskDist : na
+    strategy.entry("KalPct Short", strategy.short, qty = qty)
+    strategy.exit("KalPct Short Exit", "KalPct Short", stop = activeStop, limit = activeTarget)
+
+if strategy.position_size != 0
+    float avgPx = strategy.position_avg_price
+    bool beLong  = useBE and strategy.position_size > 0 and high >= avgPx + riskDist
+    bool beShort = useBE and strategy.position_size < 0 and low <= avgPx - riskDist
+    if beLong
+        activeStop := math.max(na(activeStop) ? avgPx : activeStop, avgPx)
+    if beShort
+        activeStop := math.min(na(activeStop) ? avgPx : activeStop, avgPx)
+    if strategy.position_size > 0
+        strategy.exit("KalPct Long Exit", "KalPct Long", stop = activeStop, limit = activeTarget)
+    else
+        strategy.exit("KalPct Short Exit", "KalPct Short", stop = activeStop, limit = activeTarget)
+
+    int held = bar_index - strategy.opentrades.entry_bar_index(0) + 1
+    if held >= maxHold
+        strategy.close((strategy.position_size > 0 ? "KalPct Long" : "KalPct Short"), comment = "Time", immediately = true)
+
+bool eodFlat = useEodFlat and hour == eodHour and minute >= eodMinute and strategy.position_size != 0
+if eodFlat
+    strategy.close_all(comment = "EOD Flat")
+
+// JSON Webhook
+if useWebhook and (longSignal or shortSignal)
+    string side = longSignal ? "BUY" : "SELL"
+    string payload = "{\"strategy\":\"TnSovereignKalmanPercentileRegimeV6\",\"version\":\"v26.1126.0630\",\"symbol\":\"" + syminfo.ticker + "\",\"tf\":\"" + timeframe.period + "\",\"side\":\"" + side + "\",\"rank\":" + str.tostring(pRank[1], "#.0") + ",\"z\":" + str.tostring(z[1], "#.00") + ",\"qty\":" + str.tostring(qty) + "}"
+    alert(payload, alert.freq_once_per_bar_close)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  視覺層
+// ─────────────────────────────────────────────────────────────────────────
+plot(showBands ? km : na, "Kalman Mean", color = color.new(#ffb347, 0), linewidth = 2)
+plot(showBands ? bandU : na, "Percentile Upper", color = color.new(#ff4d6d, 10), linewidth = 1)
+plot(showBands ? bandL : na, "Percentile Lower", color = color.new(#00e5a0, 10), linewidth = 1)
+plot(showLevels and strategy.position_size != 0 ? activeStop : na, "Active Stop", color = color.new(color.orange, 0), linewidth = 2, style = plot.style_linebr)
+plot(showLevels and strategy.position_size != 0 ? activeTarget : na, "Active Target", color = color.new(#00e5a0, 0), linewidth = 1, style = plot.style_linebr)
+plotshape(showSignals and longSignal, "KalPct Long", shape.triangleup, location.belowbar, color = color.new(#00e5a0, 0), size = size.tiny, text = "KPB")
+plotshape(showSignals and shortSignal, "KalPct Short", shape.triangledown, location.abovebar, color = color.new(#ff4d6d, 0), size = size.tiny, text = "KPB")
+bgcolor(longSignal ? color.new(#00e5a0, 94) : shortSignal ? color.new(#ff4d6d, 94) : na)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  因果儀表板
+// ─────────────────────────────────────────────────────────────────────────
+var table dash = table.new(position.top_right, 2, 8, border_width = 1, border_color = color.new(#8a8f98, 70))
+if barstate.islast and showDash
+    string sigTxt = longSignal ? "KPB LONG" : shortSignal ? "KPB SHORT" : "WAIT"
+    string posTxt = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT"
+    string holdTxt = strategy.position_size != 0 ? str.tostring(bar_index - strategy.opentrades.entry_bar_index(0) + 1) + "/" + str.tostring(maxHold) : "—"
+    string regimeTxt = not useDaily ? "OFF" : (na(dEma) or na(dEma[1]) ? "N/A" : (dEma > dEma[1] ? "UP" : "DOWN"))
+    table.cell(dash, 0, 0, "版本", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 0, "v26.1126.0630", text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 1, "訊號", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 1, sigTxt, text_color = longSignal or shortSignal ? color.new(#00e5a0, 0) : color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 2, "分位 rank (前根)", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 2, na(pRank) or na(pRank[1]) ? "N/A" : str.tostring(pRank[1], "#.0") + " / ≤" + str.tostring(tailRank, "#.0"), text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 3, "z (vol 單位)", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 3, na(z) ? "N/A" : str.tostring(z, "#.00"), text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 4, "均值速度 (vol 比)", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 4, str.tostring(ratio, "#.00") + "x", text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 5, "日線體制 / RVOL", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 5, regimeTxt + " / " + (not useRvol ? "OFF" : (na(rvolV) ? "N/A" : str.tostring(rvolV, "#.##"))), text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 6, "部位 / 持倉", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 6, posTxt + " " + holdTxt, text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 7, "淨損益", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 7, str.tostring(strategy.netprofit, format.mintick), text_color = strategy.netprofit >= 0 ? color.new(#00e5a0, 0) : color.new(#ff4d6d, 0), text_size = size.small)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  DATA NOTES
+//  · 全庫 grep -il "kalman" strategies/*.pine 僅命中註解文字，無任何卡爾曼
+//    狀態遞推實作；percentile 命中皆為 ATR / 通道寬度之波動百分位，
+//    並無「價格對卡爾曼均值標準化 z 之實測分位帶」策略。
+//  · 原作並未假設常態，改以 ta.percentile_linear_interpolation 取內插
+//    分位數；k=1 取前根已收盤分量，進場再要求前根尾端 + 當根收盤復原。
+//  · 日線 EMA 取 request.security(..., lookahead_on)[1]，即前一根已收盤
+//    日線值；標的無效時 ignore_invalid_symbol 回 na 並 fail-closed。
+//  · 原作者為 indicator() 且無風控；本版為自足 v6 strategy()，
+//    未經獨立回測驗證，不主張任何績效。
+// ═══════════════════════════════════════════════════════════════════════════
