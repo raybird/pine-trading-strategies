@@ -1,0 +1,268 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════
+//  TeleNexus Sovereign Engle-Granger Cointegration V6
+//  主權化移植自 mihakralj/pinescript (MIT License, Copyright 2025 Miha Kralj)
+//  indicators/statistics/cointegration.pine @
+//  0e91e5cfbcd5af47f0aa483fa86dcb0d5a7f471b
+// ═══════════════════════════════════════════════════════════════════════════
+//  Version   : v26.1127.0630
+//  Timestamp : 2026-11-27 06:30 CST (UTC+8)
+//  Source    : mihakralj/pinescript — MIT — Cointegration (COINTEGRATION)
+//  Core      : Engle-Granger 兩步驟。先以滾動協方差 / 變異數求長期對沖比
+//              beta = corr(a,b)×σa/σb 與 alpha = mean(a)−beta×mean(b)，
+//              建構價差 resid = a−(alpha+beta×b)；再對 Δresid = γ×resid[−1]
+//              + ε 做 ADF 迴歸，以 t = γ/SE(γ) 判定價差是否平穩（愈負愈
+//              強）。僅在平穩證據成立且 z 偏離後收盤復原時進場。
+//
+//  主權化要點（相對原指標）
+//    1. 原作 solely indicator() 僅畫 ADF 值 → 改寫為 self-contained v6
+//       strategy()，ADF 為共整合閘門、z 復原為進場證據
+//    2. 加入 ATR 硬停損 + R 倍數目標 + 1R 保本 + 最長持倉 + z 回中出場
+//    3. 風險距離定倉 + 名目槓桿封頂，qty 以 int 落地
+//    4. 日線 EMA200 方向與斜率雙閘門（前根已收盤值、ignore_invalid_symbol）
+//       + RVOL / 時段 / 每日平倉 / 冷卻 / DD 守門
+//    5. 所有 beta / alpha / ADF / z 分量一律取前一根已收盤值；
+//       barstate.isconfirmed、process_orders_on_close=false，訊號次根開盤成交
+//    6. JSON Webhook 與因果儀表板；移除任何績效宣稱
+//    7. 僅交易主腿現貨／期貨：beta 只作共整合與價差方向證據，不代表
+//       真正持有對沖腿；此為單腿代理，非市場中性套利
+// ═══════════════════════════════════════════════════════════════════════════
+strategy("Tn Sovereign Engle-Granger Cointegration V6", "TnEGCoint_v26",
+     overlay = true,
+     initial_capital = 50000,
+     currency = currency.USD,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.02,
+     slippage = 1,
+     pyramiding = 0,
+     calc_on_every_tick = false,
+     process_orders_on_close = false,
+     max_bars_back = 1000)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  INPUTS
+// ─────────────────────────────────────────────────────────────────────────
+GRP_C = "① 共整合引擎 (Engle–Granger)"
+srcA      = input.source(close, "主腿來源序列")
+pairSym   = input.symbol("QQQ", "對沖腿標的（需與主腿高度相關）")
+period    = input.int(60, "迴歸 / ADF 取樣窗", minval = 10, maxval = 500)
+adfMax    = input.float(-2.8, "ADF t 上限（愈負愈平穩）", minval = -10.0, maxval = -0.5, step = 0.1, group = GRP_C)
+zEntry    = input.float(2.0, "進場 z 偏離閾值", minval = 0.5, maxval = 5.0, step = 0.1, group = GRP_C)
+zExit     = input.float(0.35, "z 回中出場閾值", minval = 0.0, maxval = 2.0, step = 0.05, group = GRP_C)
+betaMin   = input.float(0.10, "對沖比 beta 下限（防止偽配對）", minval = 0.0, maxval = 5.0, step = 0.05, group = GRP_C)
+allowShort = input.bool(true, "啟用空頭鏡像", group = GRP_C)
+
+GRP_E = "② 出場 (Exits)"
+useAtrStop = input.bool(true, "啟用 ATR 硬停損（強烈建議）", group = GRP_E)
+stopAtr    = input.float(1.5, "停損距離 (×ATR)", minval = 0.25, step = 0.25, group = GRP_E)
+targetR    = input.float(2.0, "停利目標 (R)，0＝停用", minval = 0.0, step = 0.25, group = GRP_E)
+useBE      = input.bool(true, "1R 後保本", group = GRP_E)
+maxHold    = input.int(12, "最長持倉 K 棒", minval = 1, group = GRP_E)
+
+GRP_R = "③ 風險與紀律 (Risk)"
+riskPct      = input.float(0.5, "單筆風險 (% 權益)", minval = 0.1, maxval = 5.0, step = 0.1, group = GRP_R)
+useLevCap    = input.bool(true, "啟用名目槓桿上限", group = GRP_R)
+maxLev       = input.float(2.0, "最大名目槓桿（名目 / 權益）", minval = 0.5, step = 0.25, group = GRP_R)
+cooldownBars = input.int(3, "出場後冷卻 K 棒", minval = 0, group = GRP_R)
+maxDD        = input.float(20.0, "最大回撤守門 (%)（0＝停用）", minval = 0.0, step = 1.0, group = GRP_R)
+
+GRP_F = "④ 濾網 (Filters)"
+useDaily   = input.bool(true, "啟用日線 EMA 體制與斜率閘門", group = GRP_F)
+dailyLen   = input.int(200, "日線 EMA 週期", minval = 20, maxval = 500, group = GRP_F)
+useSession = input.bool(false, "啟用進場時段濾網", group = GRP_F)
+sessionStr = input.session("0000-2345", "進場時段", group = GRP_F)
+useEodFlat = input.bool(false, "每日強制平倉", group = GRP_F)
+eodHour    = input.int(15, "平倉小時", minval = 0, maxval = 23, group = GRP_F)
+eodMinute  = input.int(55, "平倉分鐘", minval = 0, maxval = 59, group = GRP_F)
+useRvol    = input.bool(false, "啟用 RVOL 流動性閘門", group = GRP_F)
+rvolMin    = input.float(0.8, "RVOL 下限", minval = 0.1, step = 0.1, group = GRP_F)
+
+GRP_D = "⑤ 顯示 (Display)"
+showBands   = input.bool(true, "顯示共整合價差帶", group = GRP_D)
+showLevels  = input.bool(true, "顯示停損 / 停利線", group = GRP_D)
+showSignals = input.bool(true, "顯示訊號", group = GRP_D)
+showDash    = input.bool(true, "顯示因果儀表板", group = GRP_D)
+useWebhook  = input.bool(false, "啟用 JSON Webhook", group = GRP_D)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  核心量（Engle–Granger 兩步驟 + ADF t 統計量）
+// ─────────────────────────────────────────────────────────────────────────
+float srcB = request.security(pairSym, timeframe.period, close,
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off,
+     ignore_invalid_symbol = true)
+
+float meanA = ta.sma(srcA, period)
+float meanB = ta.sma(srcB, period)
+float sdA = ta.stdev(srcA, period)
+float sdB = ta.stdev(srcB, period)
+float corrAB = ta.correlation(srcA, srcB, period)
+float beta = sdB > 0.0 and not na(corrAB) ? corrAB * sdA / sdB : na
+float alpha = not na(beta) ? meanA - beta * meanB : na
+float spread = not na(alpha) ? srcA - (alpha + beta * srcB) : na
+
+float spreadMean = ta.sma(spread, period)
+float spreadStd = ta.stdev(spread, period)
+float spreadZ = spreadStd > 0.0 ? (spread - spreadMean) / spreadStd : na
+
+// Δresid_t = γ × resid_t−1 + ε_t；t = γ / SE(γ)，與原作 Engle–Granger 一致
+float deltaR = spread - nz(spread[1])
+float lagR = nz(spread[1])
+float gammaNum = ta.sma(deltaR * lagR, period - 1) - ta.sma(deltaR, period - 1) * ta.sma(lagR, period - 1)
+float gammaDen = ta.sma(lagR * lagR, period - 1) - math.pow(ta.sma(lagR, period - 1), 2)
+float gamma = gammaDen > 0.0 and not na(gammaNum) ? gammaNum / gammaDen : na
+float regErr = not na(gamma) ? deltaR - gamma * lagR : na
+float seSq = not na(regErr) and gammaDen > 0.0 ? ta.sma(regErr * regErr, period - 1) / gammaDen : na
+float seGamma = seSq > 0.0 ? math.sqrt(seSq) : na
+float adfT = not na(seGamma) and seGamma != 0.0 and not na(gamma) ? gamma / seGamma : na
+
+// 所有交易判讀只用前一根已收盤分量，避免當根尖峰自我撐開帶與自我通過檢定
+float betaRef = beta[1]
+float alphaRef = alpha[1]
+float adfRef = adfT[1]
+float zRef = spreadZ[1]
+float stdRef = spreadStd[1]
+float meanRef = spreadMean[1]
+
+float atrV = ta.atr(14)
+float dEmaRaw = request.security(syminfo.tickerid, "1D", ta.ema(close, dailyLen), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+float dEma = dEmaRaw[1]
+bool regimeLong = not useDaily or (not na(dEma) and not na(dEma[1]) and close > dEma and dEma > dEma[1])
+bool regimeShort = not useDaily or (not na(dEma) and not na(dEma[1]) and close < dEma and dEma < dEma[1])
+
+float rvolV = na
+if useRvol
+    float volAvg = ta.sma(volume, 20)
+    rvolV := volAvg > 0.0 ? volume / volAvg : na
+bool rvolOk = not useRvol or (not na(rvolV) and rvolV >= rvolMin)
+
+float riskDist = math.max(stopAtr * atrV, syminfo.mintick)
+bool ddOk = maxDD <= 0.0 or strategy.equity >= strategy.initial_capital * (1.0 - maxDD / 100.0)
+
+var int lastExitBar = na
+bool justClosed = strategy.closedtrades > 0 and strategy.closedtrades.exit_bar_index(strategy.closedtrades - 1) == bar_index
+if justClosed
+    lastExitBar := bar_index
+bool inCooldown = cooldownBars > 0 and not na(lastExitBar) and (bar_index - lastExitBar) < cooldownBars
+
+bool sessionOk = not useSession or not na(time(timeframe.period, sessionStr))
+bool dataOk = not na(betaRef) and not na(alphaRef) and not na(adfRef) and not na(zRef) and not na(stdRef) and not na(meanRef) and betaRef >= betaMin and stdRef > 0.0
+bool cointOk = dataOk and adfRef <= adfMax
+bool baseOk = barstate.isconfirmed and strategy.position_size == 0 and sessionOk and ddOk and rvolOk and not inCooldown and cointOk
+
+// 前根 z 深入尾端 → 當根收盤重返帶內 → beta 仍為正且 ADF 平穩證據未失效
+bool reclaimLong = zRef <= -zEntry and spreadZ > -zEntry and spreadZ > zRef and spread > meanRef
+bool reclaimShort = zRef >= zEntry and spreadZ < zEntry and spreadZ < zRef and spread < meanRef
+
+bool longSignal = baseOk and regimeLong and reclaimLong
+bool shortSignal = allowShort and baseOk and regimeShort and reclaimShort
+
+// 風險距離定倉 + 名目槓桿封頂
+float qtyRaw = strategy.equity * riskPct / 100.0 / math.max(riskDist * syminfo.pointvalue, syminfo.mintick)
+int qty = int(math.max(1, math.floor(qtyRaw)))
+if useLevCap
+    int qtyCap = int(math.floor(strategy.equity * maxLev / math.max(close * syminfo.pointvalue, syminfo.mintick)))
+    qty := math.min(qty, math.max(1, qtyCap))
+
+// ─────────────────────────────────────────────────────────────────────────
+//  執行（訊號 K 收盤確認 → 下一根開盤成交）
+// ─────────────────────────────────────────────────────────────────────────
+var float activeStop = na
+var float activeTarget = na
+
+if longSignal
+    activeStop := useAtrStop ? close - riskDist : na
+    activeTarget := targetR > 0.0 ? close + targetR * riskDist : na
+    strategy.entry("EGCoint Long", strategy.long, qty = qty)
+    strategy.exit("EGCoint Long Exit", "EGCoint Long", stop = activeStop, limit = activeTarget)
+if shortSignal
+    activeStop := useAtrStop ? close + riskDist : na
+    activeTarget := targetR > 0.0 ? close - targetR * riskDist : na
+    strategy.entry("EGCoint Short", strategy.short, qty = qty)
+    strategy.exit("EGCoint Short Exit", "EGCoint Short", stop = activeStop, limit = activeTarget)
+
+if strategy.position_size != 0
+    float avgPx = strategy.position_avg_price
+    bool beLong = useBE and strategy.position_size > 0 and high >= avgPx + riskDist
+    bool beShort = useBE and strategy.position_size < 0 and low <= avgPx - riskDist
+    if beLong
+        activeStop := math.max(na(activeStop) ? avgPx : activeStop, avgPx)
+    if beShort
+        activeStop := math.min(na(activeStop) ? avgPx : activeStop, avgPx)
+    if strategy.position_size > 0
+        strategy.exit("EGCoint Long Exit", "EGCoint Long", stop = activeStop, limit = activeTarget)
+    else
+        strategy.exit("EGCoint Short Exit", "EGCoint Short", stop = activeStop, limit = activeTarget)
+
+    int held = bar_index - strategy.opentrades.entry_bar_index(0) + 1
+    if held >= maxHold
+        strategy.close((strategy.position_size > 0 ? "EGCoint Long" : "EGCoint Short"), comment = "Time", immediately = true)
+
+    bool zNeutral = not na(spreadZ) and math.abs(spreadZ) <= zExit and barstate.isconfirmed
+    if zNeutral
+        strategy.close_all(comment = "Z Neutral", immediately = true)
+
+bool eodFlat = useEodFlat and hour == eodHour and minute >= eodMinute and strategy.position_size != 0
+if eodFlat
+    strategy.close_all(comment = "EOD Flat")
+
+// JSON Webhook
+if useWebhook and (longSignal or shortSignal)
+    string side = longSignal ? "BUY" : "SELL"
+    string payload = "{\"strategy\":\"TnSovereignEngleGrangerCointegrationV6\",\"version\":\"v26.1127.0630\",\"symbol\":\"" + syminfo.ticker + "\",\"pair\":\"" + pairSym + "\",\"side\":\"" + side + "\",\"adf\":" + str.tostring(adfRef, "#.00") + ",\"beta\":" + str.tostring(betaRef, "#.000") + ",\"z\":" + str.tostring(zRef, "#.00") + ",\"qty\":" + str.tostring(qty) + "}"
+    alert(payload, alert.freq_once_per_bar_close)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  視覺層
+// ─────────────────────────────────────────────────────────────────────────
+float bandU = not na(alpha) ? alpha + beta * srcB + zEntry * spreadStd : na
+float bandL = not na(alpha) ? alpha + beta * srcB - zEntry * spreadStd : na
+plot(showBands ? bandU : na, "Spread Upper (主腿價格等效)", color = color.new(#ff4d6d, 10), linewidth = 1)
+plot(showBands ? bandL : na, "Spread Lower (主腿價格等效)", color = color.new(#00e5a0, 10), linewidth = 1)
+plot(showLevels and strategy.position_size != 0 ? activeStop : na, "Active Stop", color = color.new(color.orange, 0), linewidth = 2, style = plot.style_linebr)
+plot(showLevels and strategy.position_size != 0 ? activeTarget : na, "Active Target", color = color.new(#00e5a0, 0), linewidth = 1, style = plot.style_linebr)
+plotshape(showSignals and longSignal, "EG Long", shape.triangleup, location.belowbar, color = color.new(#00e5a0, 0), size = size.tiny, text = "EG")
+plotshape(showSignals and shortSignal, "EG Short", shape.triangledown, location.abovebar, color = color.new(#ff4d6d, 0), size = size.tiny, text = "EG")
+bgcolor(longSignal ? color.new(#00e5a0, 94) : shortSignal ? color.new(#ff4d6d, 94) : na)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  因果儀表板
+// ─────────────────────────────────────────────────────────────────────────
+var table dash = table.new(position.top_right, 2, 9, border_width = 1, border_color = color.new(#8a8f98, 70))
+if barstate.islast and showDash
+    string sigTxt = longSignal ? "EG LONG" : shortSignal ? "EG SHORT" : "WAIT"
+    string posTxt = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT"
+    string holdTxt = strategy.position_size != 0 ? str.tostring(bar_index - strategy.opentrades.entry_bar_index(0) + 1) + "/" + str.tostring(maxHold) : "—"
+    string regimeTxt = not useDaily ? "OFF" : (na(dEma) or na(dEma[1]) ? "N/A" : (dEma > dEma[1] ? "UP" : "DOWN"))
+    table.cell(dash, 0, 0, "版本", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 0, "v26.1127.0630", text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 1, "訊號", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 1, sigTxt, text_color = longSignal or shortSignal ? color.new(#00e5a0, 0) : color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 2, "ADF t (前根)", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 2, na(adfRef) ? "N/A" : str.tostring(adfRef, "#.00") + " / ≤" + str.tostring(adfMax, "#.0"), text_color = cointOk ? color.new(#00e5a0, 0) : color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 3, "beta / 對沖腿", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 3, na(betaRef) ? "N/A" : str.tostring(betaRef, "#.000") + " / " + pairSym, text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 4, "價差 z (前根)", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 4, na(zRef) ? "N/A" : str.tostring(zRef, "#.00") + " / ±" + str.tostring(zEntry, "#.0"), text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 5, "日線體制 / RVOL", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 5, regimeTxt + " / " + (not useRvol ? "OFF" : (na(rvolV) ? "N/A" : str.tostring(rvolV, "#.##"))), text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 6, "部位 / 持倉", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 6, posTxt + " " + holdTxt, text_color = color.new(#e8ecf1, 0), text_size = size.small)
+    table.cell(dash, 0, 7, "共整合 / 單腿代理", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 7, cointOk ? "PASS / PROXY" : "FAIL", text_color = cointOk ? color.new(#00e5a0, 0) : color.new(#ff4d6d, 0), text_size = size.small)
+    table.cell(dash, 0, 8, "淨損益", text_color = color.new(#8a8f98, 0), text_size = size.small)
+    table.cell(dash, 1, 8, str.tostring(strategy.netprofit, format.mintick), text_color = strategy.netprofit >= 0 ? color.new(#00e5a0, 0) : color.new(#ff4d6d, 0), text_size = size.small)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  DATA NOTES
+//  · 全庫 grep -ril "cointegration" strategies/*.pine 為零命中；
+//    matrix_ols_stat_arb_v6 有 OLS beta + z-score 但無 ADF 殘差平穩檢定，
+//    tn_pair_corr_divergence_v6 為報價報酬價差 z，亦無 Engle–Granger。
+//  · ADF 為 t = γ / SE(γ)；門檻預設 -2.8，僅作證據閘門而非顯著性宣稱。
+//  · 對沖腿 request.security 採同週期 lookahead_off；日線體制採
+//    lookahead_on[1]（前根已收盤），標的無效時 ignore_invalid_symbol → na
+//    並 fail-closed。
+//  · 本策略僅下單主腿，beta 不用作真實對沖部位，故非市場中性；未經獨立
+//    回測驗證，不主張任何績效。
+// ═══════════════════════════════════════════════════════════════════════════

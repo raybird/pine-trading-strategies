@@ -187,7 +187,7 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 |------|------|
 | `TnSovereignNeuraRLV6` | Dueling DQN + Prioritized Experience Replay + 雙網路架構 |
 
-## Matrix & Machine Learning（矩陣與機器學習，11）
+## Matrix & Machine Learning（矩陣與機器學習，12）
 
 | 策略 | 說明 |
 |------|------|
@@ -202,6 +202,7 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 | `TnSovereignLorentzianV6` | Lorentzian 分類 + 多維特徵因果審計 |
 | `TnSovereignTopologicalSutureV6` | 拓撲連接性策略 |
 | `TnSovereignSimilarMarketStatesV6` | 歷史相似態 k-NN 交易重播（四維正規化特徵 RSI/動量/EMA 距離/相對波動 → 同設定歷史鄰居 → 以相同停損與持有期重播成 R 倍數 → 均值下界（扣 1 SE）> 成本 + 安全邊際且有利比例達標才進場 + 風險距離定倉 + 槓桿封頂 + JSON Webhook），移植自 casoon/pine-scripts (MIT, WavesUnchained) Similar Market States v1.1.0 |
+| `TnSovereignEngleGrangerCointegrationV6` | Engle–Granger 共整合（滾動 corr×σ 比求對沖比 beta → OLS 殘差 spread → Δresid 對 lag 迴歸之 ADF t=γ/SE(γ) 平穩閘門 → spread z 尾端偏離後收盤復原進場 → ATR 1.5× 停損 / 2R 目標 / 1R 保本 / z 回中 / 12 根上限 + 風險定倉 + 槓桿封頂 + 日線 EMA 雙閘門 + RVOL/時段/冷卻/DD + JSON Webhook；單腿代理非市場中性），移植自 mihakralj/pinescript (MIT) Cointegration |
 
 ## Multi-Agent, Swarm & Macro（多智能體、蜂群與宏觀，14）
 
@@ -272,4 +273,4 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 
 ---
 
-*策略總數：196（v26.1126.0630 更新）*
+*策略總數：197（v26.1127.0630 更新）*
