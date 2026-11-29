@@ -1,0 +1,383 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════
+//  TeleNexus Sovereign HTF CRT × CVD Divergence × Absorption V6
+//  主權化移植自 grzegorzkowalskigk-jpg/GEKO_tradingview (MIT)
+//  geko_strategy.pine @ main，Copyright (c) 2026 Grzegorz Kowalski
+// ═══════════════════════════════════════════════════════════════════════════
+//  Version   : v26.1130.0646
+//  Timestamp : 2026-11-30 06:46 CST (UTC+8)
+//  Source    : grzegorzkowalskigk-jpg/GEKO_tradingview — MIT — GEKO Strategy
+//  Core      : 高時框 CRT 三燭型態（C1 區間 → C2 掃蕩 → C3 反轉）為結構，
+//              實體比例 CVD 背離與成交量 Z 吸收為兩道獨立訂單流確認；
+//              中線突破後回測才進場，停損置於掃蕩極值外。
+//
+//  主權化要點（相對原作）
+//    1. 原作 process_orders_on_close=true 且 HTF 以 lookahead_off 直接取
+//       當根值 → 改為全部取 HTF / 日線前根已收盤值，lookahead_off；
+//       process_orders_on_close=false、barstate.isconfirmed 才判訊號
+//    2. 移除 2024–2030 硬編碼回測窗、策略績效面板與任何宣稱字串
+//    3. 移除原作 volatility targeting 的經驗年化估算（暖機期不穩定），
+//       改為固定風險 % + 名目槓桿封頂 + 每日回撤守門
+//    4. 補日線 EMA200 方向與斜率雙閘門、RVOL、時段、EOD、冷卻
+//    5. 吸收閘門要求 volZ、小實體、|delta|/volume 三條件同時成立
+//    6. JSON Webhook 與因果儀表板；未經獨立回測驗證，不主張績效
+// ═══════════════════════════════════════════════════════════════════════════
+strategy("Tn Sovereign HTF CRT CVD Absorption V6", "TnCRT_CVDAbs_v26",
+     overlay = true,
+     initial_capital = 100000,
+     currency = currency.USD,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.02,
+     slippage = 1,
+     pyramiding = 0,
+     calc_on_every_tick = false,
+     calc_on_order_fills = false,
+     process_orders_on_close = false,
+     max_bars_back = 1000)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  INPUTS
+// ─────────────────────────────────────────────────────────────────────────
+GRP_C = "① CRT 結構引擎"
+crtTf       = input.timeframe("60", "CRT 高時框", options = ["15", "30", "60", "240", "D", "W"], group = GRP_C)
+strictSweep = input.bool(false, "嚴格模式：C2 必須掃前日高/低", group = GRP_C)
+entryMode   = input.string("中線回測", "進場模式", options = ["C3 收盤", "中線回測"], group = GRP_C)
+slBuffer    = input.float(0.30, "掃蕩極值外停損緩衝 (×ATR)", minval = 0.0, maxval = 3.0, step = 0.05, group = GRP_C)
+setupMaxAge = input.int(24, "CRT 型態最大等待 K 棒", minval = 1, maxval = 200, group = GRP_C)
+
+GRP_F = "② 訂單流確認"
+variant      = input.string("A++", "確認變體", options = ["CRT Only", "CRT + Div", "CRT + Abs", "A++"], group = GRP_F)
+divPivotLen  = input.int(3, "背離樞軸長度", minval = 2, maxval = 20, group = GRP_F)
+divMaxDist   = input.int(120, "兩樞軸最大間距 (K 棒)", minval = 5, maxval = 2000, group = GRP_F)
+divLookback  = input.int(40, "確認新鮮度窗 (K 棒)", minval = 1, maxval = 3000, group = GRP_F)
+cvdReset     = input.string("Never", "CVD 重置錨點", options = ["Never", "Day", "Week"], group = GRP_F)
+absVolLen    = input.int(50, "成交量 Z 取樣窗", minval = 20, maxval = 200, group = GRP_F)
+absVolZ      = input.float(1.5, "吸收最小成交量 Z", minval = 0.5, maxval = 5.0, step = 0.25, group = GRP_F)
+absBodyRatio = input.float(0.50, "吸收最大實體/全距", minval = 0.1, maxval = 0.9, step = 0.05, group = GRP_F)
+absDeltaR    = input.float(0.40, "吸收最小 |Delta|/Volume", minval = 0.1, maxval = 0.9, step = 0.05, group = GRP_F)
+
+GRP_E = "③ 出場紀律"
+tp1R       = input.float(2.0, "TP1 目標 (R)，0＝停用", minval = 0.0, step = 0.25, group = GRP_E)
+tp2R       = input.float(3.0, "TP2 runner 目標 (R)", minval = 0.5, step = 0.25, group = GRP_E)
+tp1Pct     = input.float(50.0, "TP1 平倉比例 (%)", minval = 0.0, maxval = 100.0, step = 10.0, group = GRP_E)
+useBE      = input.bool(true, "TP1 後停損移至進場價", group = GRP_E)
+maxHold    = input.int(16, "最長持倉 K 棒", minval = 1, maxval = 500, group = GRP_E)
+
+GRP_R = "④ 風險與紀律"
+riskPct      = input.float(0.5, "單筆風險 (% 權益)", minval = 0.1, maxval = 5.0, step = 0.1, group = GRP_R)
+maxLev       = input.float(2.0, "最大名目槓桿", minval = 0.5, step = 0.25, group = GRP_R)
+cooldownBars = input.int(3, "出場後冷卻 K 棒", minval = 0, group = GRP_R)
+maxDD        = input.float(20.0, "最大回撤守門 (%)（0＝停用）", minval = 0.0, step = 1.0, group = GRP_R)
+
+GRP_X = "⑤ 滤網"
+useDaily   = input.bool(true, "日線 EMA 方向與斜率雙閘門", group = GRP_X)
+dailyLen   = input.int(200, "日線 EMA 週期", minval = 20, maxval = 500, group = GRP_X)
+useRvol    = input.bool(false, "啟用 RVOL 流動性閘門", group = GRP_X)
+rvolLen    = input.int(20, "RVOL 取樣窗", minval = 5, maxval = 200, group = GRP_X)
+rvolMin    = input.float(0.8, "RVOL 下限", minval = 0.1, step = 0.1, group = GRP_X)
+useSession = input.bool(false, "進場時段濾網 (America/New_York)", group = GRP_X)
+sessionStr = input.session("0930-1600", "進場時段", group = GRP_X)
+useEodFlat = input.bool(false, "15:55 ET 強制平倉", group = GRP_X)
+
+GRP_D = "⑥ 顯示"
+showLevels  = input.bool(true, "顯示停損 / 目標線", group = GRP_D)
+showSignals = input.bool(true, "顯示訊號", group = GRP_D)
+showDash    = input.bool(true, "顯示因果儀表板", group = GRP_D)
+useWebhook  = input.bool(false, "啟用 JSON Webhook", group = GRP_D)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  ORDER FLOW：實體比例 delta → CVD → 樞軸背離 → 吸收
+// ─────────────────────────────────────────────────────────────────────────
+confirmed = barstate.isconfirmed
+atr       = ta.atr(14)
+barRange  = high - low
+bullPct   = barRange > 0 ? (close - low) / barRange : 0.5
+buyVol    = volume * bullPct
+sellVol   = volume * (1.0 - bullPct)
+barDelta  = buyVol - sellVol
+
+resetCvd = (cvdReset == "Day" and ta.change(time("D")) != 0) or (cvdReset == "Week" and ta.change(time("W")) != 0)
+var float cumDelta = 0.0
+if resetCvd
+    cumDelta := 0.0
+cumDelta += barDelta
+
+priceHi = ta.pivothigh(high, divPivotLen, divPivotLen)
+priceLo = ta.pivotlow(low, divPivotLen, divPivotLen)
+var float lastPhi = na
+var int   lastPhiBar = na
+var float lastCvdHi = na
+var float lastPlo = na
+var int   lastPloBar = na
+var float lastCvdLo = na
+var int   lastBullDivBar = na
+var int   lastBearDivBar = na
+
+if resetCvd
+    lastPhi := na
+    lastPhiBar := na
+    lastCvdHi := na
+    lastPlo := na
+    lastPloBar := na
+    lastCvdLo := na
+
+if not na(priceHi)
+    pb = bar_index - divPivotLen
+    cvdAt = cumDelta[divPivotLen]
+    if not na(lastPhi) and not na(cvdAt) and not na(lastCvdHi) and pb > lastPhiBar and pb - lastPhiBar <= divMaxDist
+        if priceHi > lastPhi and cvdAt < lastCvdHi
+            lastBearDivBar := pb
+    lastPhi := priceHi
+    lastPhiBar := pb
+    lastCvdHi := cvdAt
+
+if not na(priceLo)
+    pb = bar_index - divPivotLen
+    cvdAt = cumDelta[divPivotLen]
+    if not na(lastPlo) and not na(cvdAt) and not na(lastCvdLo) and pb > lastPloBar and pb - lastPloBar <= divMaxDist
+        if priceLo < lastPlo and cvdAt > lastCvdLo
+            lastBullDivBar := pb
+    lastPlo := priceLo
+    lastPloBar := pb
+    lastCvdLo := cvdAt
+
+bullDivRecent = not na(lastBullDivBar) and bar_index - lastBullDivBar <= divLookback
+bearDivRecent = not na(lastBearDivBar) and bar_index - lastBearDivBar <= divLookback
+
+volMean  = ta.sma(volume, absVolLen)
+volStd   = ta.stdev(volume, absVolLen)
+volZ     = volStd > 0 and not na(volStd) ? (volume - volMean) / volStd : 0.0
+bodyR    = barRange > 0 ? math.abs(close - open) / barRange : 1.0
+deltaR   = volume > 0 ? math.abs(barDelta) / volume : 0.0
+isAbsorb = volume > 0 and volZ >= absVolZ and bodyR <= absBodyRatio and deltaR >= absDeltaR
+bullAbs  = isAbsorb and barDelta > 0
+bearAbs  = isAbsorb and barDelta < 0
+var int lastBullAbsBar = na
+var int lastBearAbsBar = na
+if bullAbs
+    lastBullAbsBar := bar_index
+if bearAbs
+    lastBearAbsBar := bar_index
+bullAbsRecent = not na(lastBullAbsBar) and bar_index - lastBullAbsBar <= divLookback
+bearAbsRecent = not na(lastBearAbsBar) and bar_index - lastBearAbsBar <= divLookback
+
+// ─────────────────────────────────────────────────────────────────────────
+//  HTF CRT：全部取前一根已收盤 HTF 燭，零前視
+// ─────────────────────────────────────────────────────────────────────────
+[c1H, c1L, c2H, c2L, c3C, htfAtr, htfTime] = request.security(syminfo.tickerid, crtTf,
+     [high[2], low[2], high[1], low[1], close[1], ta.atr(14)[1], time[1]],
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off,
+     ignore_invalid_symbol = true)
+
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]],
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off,
+     ignore_invalid_symbol = true)
+
+[dEma1, dEma2] = request.security(syminfo.tickerid, "D",
+     [ta.ema(close, dailyLen)[1], ta.ema(close, dailyLen)[2]],
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off,
+     ignore_invalid_symbol = true)
+
+var int lastHtfTime = na
+newHtf = not na(htfTime) and (na(lastHtfTime) or htfTime != lastHtfTime)
+if newHtf
+    lastHtfTime := htfTime
+
+var int   setupDir = 0
+var int   setupBar = na
+var float c1High = na
+var float c1Low = na
+var float c1Mid = na
+var float sweepLv = na
+var int   breachState = 0
+
+if newHtf and confirmed and not na(c1H) and not na(c1L) and not na(c2H) and not na(c2L) and not na(c3C)
+    bullCrt = c2L < c1L and c3C > c1L and c3C <= c1H
+    bearCrt = c2H > c1H and c3C < c1H and c3C >= c1L
+    if strictSweep
+        bullCrt := bullCrt and not na(pdl) and c2L < pdl
+        bearCrt := bearCrt and not na(pdh) and c2H > pdh
+    if bullCrt or bearCrt
+        setupDir := bullCrt ? 1 : -1
+        setupBar := bar_index
+        c1High := c1H
+        c1Low := c1L
+        c1Mid := (c1H + c1L) / 2.0
+        sweepLv := bullCrt ? c2L : c2H
+        breachState := 0
+
+if not na(setupBar) and bar_index - setupBar > setupMaxAge
+    setupDir := 0
+    breachState := 0
+
+// ─────────────────────────────────────────────────────────────────────────
+//  GATES
+// ─────────────────────────────────────────────────────────────────────────
+needDiv = variant == "CRT + Div" or variant == "A++"
+needAbs = variant == "CRT + Abs" or variant == "A++"
+confOk = (not needDiv or (setupDir == 1 ? bullDivRecent : bearDivRecent)) and (not needAbs or (setupDir == 1 ? bullAbsRecent : bearAbsRecent))
+
+dailyOk = not useDaily or (not na(dEma1) and not na(dEma2) and ((setupDir == 1 and close > dEma1 and dEma1 > dEma2) or (setupDir == -1 and close < dEma1 and dEma1 < dEma2)))
+rvolBase = ta.sma(volume, rvolLen)[1]
+rvolOk = not useRvol or (not na(rvolBase) and rvolBase > 0 and volume > rvolBase * rvolMin)
+sessOk = not useSession or not na(time("", sessionStr, "America/New_York"))
+eodNow = useEodFlat and not na(time("", "1555-2359", "America/New_York"))
+
+var int   lastExitBar = na
+var float peakEq = strategy.equity
+if strategy.equity > peakEq
+    peakEq := strategy.equity
+ddPct = peakEq > 0 ? (peakEq - strategy.equity) / peakEq * 100.0 : 0.0
+coolOk = na(lastExitBar) or bar_index - lastExitBar >= cooldownBars
+ddOk = maxDD <= 0 or ddPct < maxDD
+
+// ─────────────────────────────────────────────────────────────────────────
+//  ENTRY TRIGGER
+// ─────────────────────────────────────────────────────────────────────────
+trigger = false
+if confirmed and setupDir != 0 and strategy.position_size == 0 and not eodNow and not na(c1Mid)
+    if entryMode == "C3 收盤"
+        if breachState == 0 and bar_index == setupBar
+            trigger := true
+            breachState := 2
+    else
+        if breachState == 0
+            if setupDir == 1 and close > c1Mid
+                breachState := 1
+            else if setupDir == -1 and close < c1Mid
+                breachState := 1
+        else if breachState == 1
+            retest = setupDir == 1 ? (low <= c1Mid and close > c1Mid) : (high >= c1Mid and close < c1Mid)
+            if retest
+                trigger := true
+                breachState := 2
+
+canEnter = trigger and confOk and dailyOk and rvolOk and sessOk and coolOk and ddOk
+
+// ─────────────────────────────────────────────────────────────────────────
+//  EXECUTION + RISK
+// ─────────────────────────────────────────────────────────────────────────
+var float entryPxT = na
+var float stopT = na
+var float tp1T = na
+var float tp2T = na
+var int   dirT = 0
+var int   entryBarT = na
+var float qtyT = na
+var bool  tp1Done = false
+var bool  entryFired = false
+var int   skippedSizing = 0
+
+entryFired := false
+
+if canEnter and strategy.position_size == 0 and not na(sweepLv)
+    px = close
+    refAtr = not na(htfAtr) and htfAtr > 0 ? htfAtr : atr
+    stopLv = setupDir == 1 ? sweepLv - slBuffer * refAtr : sweepLv + slBuffer * refAtr
+    riskDist = math.abs(px - stopLv)
+    if not na(riskDist) and riskDist > 0 and not na(refAtr)
+        riskAmt = strategy.equity * riskPct / 100.0
+        pv = math.max(syminfo.pointvalue, 0.0000001)
+        qty = riskAmt / (riskDist * pv)
+        notionalCap = maxLev * strategy.equity / (px * pv)
+        qty := math.min(qty, notionalCap)
+        qty := syminfo.type == "futures" ? math.floor(qty) : qty
+        if qty > 0
+            tp1T := px + setupDir * tp1R * riskDist
+            tp2T := px + setupDir * tp2R * riskDist
+            entryPxT := px
+            stopT := stopLv
+            dirT := setupDir
+            entryBarT := bar_index
+            qtyT := qty
+            tp1Done := false
+            if dirT == 1
+                strategy.entry("Long", strategy.long, qty = qty, comment = "CRT-L")
+                if tp1R > 0 and tp1Pct > 0 and tp1Pct < 100
+                    strategy.exit("L-TP1", "Long", qty_percent = tp1Pct, limit = tp1T, stop = stopT, comment_profit = "TP1", comment_loss = "SL")
+                    strategy.exit("L-Run", "Long", limit = tp2T, stop = stopT, comment_profit = "TP2", comment_loss = "SL")
+                else
+                    strategy.exit("L-Exit", "Long", limit = tp2T, stop = stopT, comment_profit = "TP2", comment_loss = "SL")
+            else
+                strategy.entry("Short", strategy.short, qty = qty, comment = "CRT-S")
+                if tp1R > 0 and tp1Pct > 0 and tp1Pct < 100
+                    strategy.exit("S-TP1", "Short", qty_percent = tp1Pct, limit = tp1T, stop = stopT, comment_profit = "TP1", comment_loss = "SL")
+                    strategy.exit("S-Run", "Short", limit = tp2T, stop = stopT, comment_profit = "TP2", comment_loss = "SL")
+                else
+                    strategy.exit("S-Exit", "Short", limit = tp2T, stop = stopT, comment_profit = "TP2", comment_loss = "SL")
+            entryFired := true
+        else
+            skippedSizing += 1
+
+if strategy.position_size != 0 and not na(entryPxT) and not na(qtyT)
+    posAbs = math.abs(strategy.position_size)
+    if useBE and not tp1Done and tp1R > 0 and tp1Pct > 0 and tp1Pct < 100 and posAbs < qtyT - syminfo.mintick
+        tp1Done := true
+        if dirT == 1
+            strategy.cancel("L-Run")
+            strategy.exit("L-RunBE", "Long", limit = tp2T, stop = entryPxT, comment_profit = "TP2", comment_loss = "BE")
+        else
+            strategy.cancel("S-Run")
+            strategy.exit("S-RunBE", "Short", limit = tp2T, stop = entryPxT, comment_profit = "TP2", comment_loss = "BE")
+
+    if not na(entryBarT) and bar_index - entryBarT >= maxHold
+        if dirT == 1
+            strategy.close("Long", comment = "TimeStop")
+        else
+            strategy.close("Short", comment = "TimeStop")
+
+if eodNow and strategy.position_size != 0
+    strategy.closeAll(comment = "EOD")
+
+if newHtf and confirmed and strategy.position_size != 0 and setupDir != 0 and dirT != 0 and setupDir != dirT
+    strategy.closeAll(comment = "ReverseCRT")
+
+if strategy.position_size == 0 and not na(entryPxT)
+    lastExitBar := bar_index
+    entryPxT := na
+    stopT := na
+    tp1T := na
+    tp2T := na
+    dirT := 0
+    entryBarT := na
+    qtyT := na
+    tp1Done := false
+
+// ─────────────────────────────────────────────────────────────────────────
+//  ALERT + DISPLAY
+// ─────────────────────────────────────────────────────────────────────────
+if useWebhook and entryFired
+    sideTxt = dirT == 1 ? "LONG" : "SHORT"
+    msg = '{"event":"ENTRY","strategy":"TnSovereignHtfCrtCvdAbsorptionV6","version":"v26.1130.0646","symbol":"' + syminfo.ticker + '","side":"' + sideTxt + '","price":' + str.tostring(entryPxT, format.mintick) + ',"stop":' + str.tostring(stopT, format.mintick) + ',"crt_tf":"' + crtTf + '","variant":"' + variant + '"}'
+    alert(msg, alert.freq_once_per_bar_close)
+
+plot(showLevels and not na(stopT) ? stopT : na, "Active Stop", color = color.red, style = plot.style_linebr, linewidth = 1)
+plot(showLevels and not na(tp2T) ? tp2T : na, "Runner Target", color = color.green, style = plot.style_linebr, linewidth = 1)
+plotshape(showSignals and entryFired and dirT == 1, "Long Signal", shape.triangleup, location.belowbar, color.lime, size = size.tiny)
+plotshape(showSignals and entryFired and dirT == -1, "Short Signal", shape.triangledown, location.abovebar, color.red, size = size.tiny)
+
+var table dash = table.new(position.top_right, 2, 9, bgcolor = color.new(#1e222d, 12), border_color = color.new(color.gray, 80), border_width = 1)
+if showDash and barstate.islastconfirmedhistory
+    dirTxt = setupDir == 1 ? "BULL CRT" : setupDir == -1 ? "BEAR CRT" : "WAIT"
+    divTxt = setupDir == 1 ? (bullDivRecent ? "BULL" : "NONE") : (bearDivRecent ? "BEAR" : "NONE")
+    absTxt = setupDir == 1 ? (bullAbsRecent ? "BULL" : "NONE") : (bearAbsRecent ? "BEAR" : "NONE")
+    table.cell(dash, 0, 0, "HTF CRT × CVD × ABS", text_color = color.white, bgcolor = color.new(#2a2e39, 0), text_size = size.small)
+    table.cell(dash, 1, 0, "v26.1130.0646", text_color = color.white, bgcolor = color.new(#2a2e39, 0), text_size = size.small)
+    table.cell(dash, 0, 1, "CRT", text_color = color.gray, text_size = size.small)
+    table.cell(dash, 1, 1, dirTxt + " / " + crtTf, text_color = setupDir == 0 ? color.gray : (setupDir == 1 ? color.lime : color.red), text_size = size.small)
+    table.cell(dash, 0, 2, "CVD Div", text_color = color.gray, text_size = size.small)
+    table.cell(dash, 1, 2, divTxt, text_color = color.aqua, text_size = size.small)
+    table.cell(dash, 0, 3, "Absorption", text_color = color.gray, text_size = size.small)
+    table.cell(dash, 1, 3, absTxt, text_color = color.aqua, text_size = size.small)
+    table.cell(dash, 0, 4, "Daily EMA", text_color = color.gray, text_size = size.small)
+    table.cell(dash, 1, 4, not useDaily ? "OFF" : (dailyOk ? "ALIGN" : "BLOCK"), text_size = size.small)
+    table.cell(dash, 0, 5, "RVOL", text_color = color.gray, text_size = size.small)
+    table.cell(dash, 1, 5, not useRvol ? "OFF" : (rvolOk ? "PASS" : "BLOCK"), text_size = size.small)
+    table.cell(dash, 0, 6, "Session", text_color = color.gray, text_size = size.small)
+    table.cell(dash, 1, 6, not useSession ? "24H" : (sessOk ? "OPEN" : "CLOSED"), text_size = size.small)
+    table.cell(dash, 0, 7, "DD / Cooldown", text_color = color.gray, text_size = size.small)
+    table.cell(dash, 1, 7, str.tostring(ddPct, "#.#") + "% / " + (coolOk ? "OK" : "BLOCK"), text_size = size.small)
+    table.cell(dash, 0, 8, "Sizing Skip", text_color = color.gray, text_size = size.small)
+    table.cell(dash, 1, 8, str.tostring(skippedSizing), text_color = skippedSizing > 0 ? color.orange : color.white, text_size = size.small)

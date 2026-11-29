@@ -160,7 +160,7 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 | `TnSovereignReversalScoreV6` | 流動性掃蕩反轉評分斜坡（Score A→H 逐級評分：① Relational Sweep 穿越再回收【swing ± buffer】② ATR corridor 常態帶 ③ HTF EMA 200/50 趨勢地 ④ BOS 結構確認 ⑤ Wave-Trend MOM 9×12 動量對位 → 每關升一級 → minEntryGrade【E~H】+ Quality Cap 門檻 + EMA 退火 Signal Capacitor 防過度交易 + 0.75R SL/1.5R TP Bracket + Trailing + 1-R loss barrier + JSON Webhook），移植自 casoon/pine-scripts (WavesUnchained) Reversal Engine Score v1.6.1（與已存在之 TnSovereignReversalEngineV6 分形熵版互為強化對） |
 | `TnSovereignNySmtIfvgV6` | NY 股市 Killzone ICT 三段式（09:35-11:00 ET 時段紀律 + 每 session 限單 + 15:55 強制平倉 → HTF 收線 EMA+結構偏見【request.security [1]/[2] 非重繪】＋ VWAP 對齊 → 跨資產 SMT Divergence 武裝【pivothigh/low 右側確認 + 主/關標的掃流動性背離 + 拒絕收線 + 25-bar 有效窗】→ FVG 反轉為 IFVG【ATR 0.15 門檻 + 0.45 實體位移】→ 反轉後回測觸及才進場 → Swing SL + 1R 部停 60% + 0.05R 保本鎖 → 1:2/1:3/靜止流動性 1.5R-3R 跑者），移植自 Rakeshks7/ict-ny-smt-ifvg-pine-v6 |
 
-## Volume & Order Flow（成交量與訂單流，16）
+## Volume & Order Flow（成交量與訂單流，17）
 
 | 策略 | 說明 |
 |------|------|
@@ -180,6 +180,7 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 | `tn_liquidity_sovereign_v6` | 4 層因果對位流動性審計 |
 | `TnSovereignLiquidityMagnetV6` | 機率評分流動性磁鐵引擎（四維權重 + Pool 排名），移植自 FEELS Liquidity Magnet v1.6.4 |
 | `TnSovereignIctVpContinuationV6` | ICT 量價輪廓延續（確定性 VP 直方圖【POC/VAH/VAL/HVN/LVN】→ 價值接受 → BOS → 位移 → FVG 回撤延續入場 → 部分平倉 + Runner），移植自 pranay123-stack/Tradingview_Pinescript_Strategy |
+| `TnSovereignHtfCrtCvdAbsorptionV6` | HTF CRT × CVD 背離 × 成交量 Z 吸收（C1 區間→C2 掃蕩→C3 反轉，中線突破回測進場 + 實體比例 delta 樞軸背離 + 高量小實體吸收雙確認 + ATR 結構停損 / TP1 50%@2R / BE / TP2@3R / 16 根上限 + 風險定倉與槓桿封頂 + 日線 EMA 雙閘門 + RVOL/時段/冷卻/DD + JSON Webhook），移植自 grzegorzkowalskigk-jpg/GEKO_tradingview (MIT) |
 
 ## Deep Reinforcement Learning（深度強化學習，1）
 
