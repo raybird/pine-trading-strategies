@@ -52,7 +52,7 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 | `TnSovereignAtrBandRatchetTrendV6` | ATR 單向棘輪帶趨勢追蹤（EMA(21) 基底 + ATR(10)×2 單向棘輪支撐／阻力帶 → 收盤越帶即停損反手 → 趨勢中回測 EMA 基底再進場 → 帶緣即真實盤中停損 + R 倍數停利 → 風險距離定倉（syminfo.pointvalue 風險金額 ÷ 停損距離）並以槓桿名目封頂 + HTF 偏見閘門 + 時段/每日平倉紀律 + JSON Webhook），移植自 loctai/pinescript (MIT) trend_following.pine |
 | `TnSovereignKamaEfficiencyRegimeV6` | KAMA 效率比率自適應趨勢（ER=｜src−src[n]｜/Σ｜src−src[1]｜→ sc=[ER×(快α−慢α)+慢α]² 之 Kaufman 自適應平滑 → 快慢雙 KAMA 交叉 + ER 下限 + 快線斜率確認 → ATR 2.0× 停損 / 2.5R 目標 / 1R 保本 / 12 根上限 + 風險距離定倉與槓桿封頂 + 日線 EMA200 方向與斜率閘門 + RVOL/時段/冷卻/DD + JSON Webhook），移植自 mihakralj/pinescript (MIT) KAMA |
 
-## Mean Reversion & Oscillator（均值回歸與振盪指標，28）
+## Mean Reversion & Oscillator（均值回歸與振盪指標，29）
 
 | 策略 | 說明 |
 |------|------|
@@ -84,6 +84,7 @@ TeleNexus 旗下所有已實體化的 Pine Script v6 策略，按技術邏輯分
 | `TnSovereignIbsMeanReversionV6` | IBS 內部 K 棒強度均值回歸（IBS=(close−low)/(high−low) 低檔進場 + 收盤低於「N 日高點 − k×平均真實區間」拉回帶 + 原作者之前日高點出場 → 主權化補 ATR 硬停損 / R 倍數停利 / 1R 保本 / 持倉上限 + 風險距離定倉與槓桿封頂 + 日線 EMA 體制 + RVOL 閘門 + JSON Webhook），移植自 Aitradingroom/ai-trading-room (MIT) IBS Mean Reversion |
 | `TnSovereignLaguerreRsiRegimeV6` | Laguerre RSI 低延遲體制策略（四階 Laguerre 全通 IIR 級聯 L0..L3 + 相鄰級差 cu/cd 重構 RSI + gamma 阻尼 + LRSI 穿越 0.2/0.8 進場 + L0>L1/L0<L1 級聯斜率確認 → 主權化補 ATR 硬停損 / R 倍數停利 / 1R 保本 / 8 根上限 + 風險距離定倉與槓桿封頂 + 日線 EMA200 方向與斜率雙閘門【前根已收盤值】+ RVOL / 時段 / 每日平倉 / 冷卻 / DD 守門 + JSON Webhook），移植自 mihakralj/pinescript (MIT) LRSI: Laguerre RSI |
 | `TnSovereignKalmanPercentileRegimeV6` | 卡爾曼均值 × 實測分位數厚尾帶均值回歸（局部水平卡爾曼濾波 km + 波動自適應 Q=qr×clamp(vFast/vSlow)² → z=(src−km)/vol → ta.percentile_linear_interpolation 取 5/95 內插分位帶，不假設常態且保留厚尾偏斜 → 前根 percentrank 落在 ≤5 / ≥95 尾端 + 當根收盤重返分位帶 + km 斜率確認 → ATR 1.5× 停損 / 2R 目標 / 1R 保本 / 8 根上限 + 風險距離定倉與槓桿封頂 + 日線 EMA200 方向與斜率雙閘門【前根已收盤值】+ RVOL / 時段 / 每日平倉 / 冷卻 / DD + JSON Webhook），移植自 NQ-stats-MX/kalman-percentile-bands (MIT) Kalman Percentile Bands |
+| `TnSovereignWilliamsOpportunityV6` | Williams %R 極端區機會窗回升（%R 進入極端區【多 ≤ zone / 空 ≥ 100−zone】開啟機會窗並鎖定窗口極值 → 自極值回升【%R 回升 ≥ wrRecovery、收盤離極值 ≥ priceRecovery×ATR、雙雙轉向】成立 Recovery 進場，另備 Early in zone / Confirmation after exit / Higher-low retest 三種替代定義 → ADX 區間上限 + RVOL / 時段 / 每日平倉 / 冷卻 / DD 紀律 → ATR 2.0× 停損 / 2.0R 目標 / 1R 保本 / 12 根上限 + 風險距離定倉與槓桿封頂 + JSON Webhook），移植自 casoon/pine-scripts (MIT, WavesUnchained) Kestrel Opportunity Lens 訊號狀態機並主權化為真實交易策略 |
 
 ## Volatility & Breakout（波動率與突破，26）
 
